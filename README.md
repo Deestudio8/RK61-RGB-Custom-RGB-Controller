@@ -4,6 +4,20 @@ An open-source, cross-platform RGB controller, live audio visualizer, and screen
 
 Built with **PySide6**, it unlocks smooth, non-blinking **volatile RAM streaming (`0x06 0x00`)** over USB HID Feature Reports (`0x0A`) — eliminating onboard flash wear and global strobe flickering during live music and custom software animations.
 
+> **Disclaimer (Vibecoded / Made with AI):** This project was vibecoded with AI assistance. It works on my setup, may have rough edges, and is provided as-is — use at your own discretion.
+
+---
+
+## Download
+
+Pre-built standalone binaries for **Windows** (`RK61-RGB-Studio.exe`) and **Linux** (`RK61-RGB-Studio-linux-x86_64`) are available on the [Releases page](https://github.com/Deestudio8/RK61-RGB-Custom-RGB-Controller/releases) (latest: [v1.0.0](https://github.com/Deestudio8/RK61-RGB-Custom-RGB-Controller/releases/tag/v1.0.0)).
+
+On Linux, mark the downloaded binary as executable before running:
+```bash
+chmod +x RK61-RGB-Studio-linux-x86_64
+./RK61-RGB-Studio-linux-x86_64
+```
+
 ---
 
 ## Features
