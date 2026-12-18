@@ -1,0 +1,24 @@
+# Python / Virtualenvs
+.venv/
+.venv-win/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PyInstaller & Build Artifacts
+build/
+dist/
+*.exe
+*.manifest
+
+# User Runtime Config & Tokens
+config.json
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
