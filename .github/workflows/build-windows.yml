@@ -79,6 +79,7 @@ jobs:
         run: |
           chmod +x artifacts/RK61-RGB-Studio-Linux/RK61-RGB-Studio-linux-x86_64
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
             artifacts/RK61-RGB-Studio-Windows/RK61-RGB-Studio.exe \
             artifacts/RK61-RGB-Studio-Linux/RK61-RGB-Studio-linux-x86_64 \
             --title "${GITHUB_REF_NAME}" \
