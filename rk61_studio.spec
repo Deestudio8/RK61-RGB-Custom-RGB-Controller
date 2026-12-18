@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
+import sys
+
+hidden_imports = ['hid', 'soundcard', 'mss'] if sys.platform.startswith('win') else []
 
 a = Analysis(
     ['rk61_app.py'],
     pathex=[],
     binaries=[],
-    datas=[],
-    hiddenimports=['hid', 'soundcard', 'mss'],
+    datas=[('rk61_screen_helper.py', '.'), ('rk61_hid.py', '.')],
+    hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

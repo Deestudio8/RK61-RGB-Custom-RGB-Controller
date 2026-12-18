@@ -656,7 +656,7 @@ class Rk61RgbController:
 
         try:
             res = subprocess.run(
-                ["pkexec", "/usr/bin/python3", os.path.abspath(__file__), "--apply-stdin"],
+                ["pkexec", "/usr/bin/python3", self._script_path(), "--apply-stdin"],
                 input=json.dumps(cfg),
                 capture_output=True,
                 text=True,
@@ -670,6 +670,16 @@ class Rk61RgbController:
         except Exception as e:
             return False, str(e)
 
+    @staticmethod
+    def _script_path() -> str:
+        """Return path to rk61_hid.py for /usr/bin/python3 pkexec helpers, including PyInstaller bundles."""
+        base_dir = getattr(sys, "_MEIPASS", None)
+        if base_dir:
+            bundled = os.path.join(base_dir, "rk61_hid.py")
+            if os.path.isfile(bundled):
+                return bundled
+        return os.path.abspath(__file__)
+
     def install_udev_rule(self) -> Tuple[bool, str]:
         """Installs Linux uaccess udev rule for passwordless RK61 HID access."""
         if not IS_LINUX:
@@ -679,7 +689,7 @@ class Rk61RgbController:
         pid = info.get("pid", "00e1")
         try:
             res = subprocess.run(
-                ["pkexec", "/usr/bin/python3", os.path.abspath(__file__), "--install-udev", vid, pid],
+                ["pkexec", "/usr/bin/python3", self._script_path(), "--install-udev", vid, pid],
                 capture_output=True,
                 text=True,
                 timeout=30,

@@ -41,6 +41,12 @@ pkexec /usr/bin/python3 ./rk61_hid.py --install-udev 258a 00e1
 
 Or click **Enable Passwordless USB (udev)** directly inside the GUI.
 
+### Build standalone Linux executable
+```bash
+./build_linux.sh
+```
+Output executable: `dist/RK61-RGB-Studio`.
+
 ### Linux Dependencies
 - Python 3.10+ & `PySide6` (`requirements.txt`)
 - `parec` (PipeWire/PulseAudio monitor capture for Music Reactive)
@@ -65,7 +71,7 @@ python rk61_app.py
 build_windows.bat
 ```
 Output executable: `dist\RK61-RGB-Studio.exe`.  
-A GitHub Actions workflow is also included in [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) to build `RK61-RGB-Studio.exe` automatically on Windows runners.
+A GitHub Actions workflow is also included in [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) to build both `RK61-RGB-Studio.exe` (Windows) and `RK61-RGB-Studio-linux-x86_64` (Linux) automatically on GitHub runners (and publish them to GitHub Releases on `v*` tags).
 
 ---
 

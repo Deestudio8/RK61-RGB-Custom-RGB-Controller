@@ -1945,7 +1945,8 @@ class ScreenAmbientWorker(QThread):
         if sys.platform.startswith("win"):
             self._run_windows_mss()
             return
-        helper_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rk61_screen_helper.py")
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        helper_path = os.path.join(base_dir, "rk61_screen_helper.py")
         cmd = ["/usr/bin/python3", "-u", helper_path]
         if self._restore_token:
             cmd.extend(["--token", self._restore_token])

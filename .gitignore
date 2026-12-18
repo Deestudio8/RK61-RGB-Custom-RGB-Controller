@@ -1,5 +1,6 @@
 # Python / Virtualenvs
 .venv/
+.venv-build/
 .venv-win/
 venv/
 __pycache__/
