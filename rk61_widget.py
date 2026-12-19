@@ -4,6 +4,7 @@ RK61 RGB Studio - Interactive 61-Key RGB Painter, Music Reactive & Animation Wid
 Cross-platform PySide6 widget for Royal Kludge RK61 (SinoWealth 258A:00E1).
 """
 
+import json
 import os
 import math
 import time
@@ -15,7 +16,8 @@ from PySide6.QtCore import Qt, QRectF, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame,
-    QComboBox, QSlider, QCheckBox, QColorDialog, QMessageBox, QProgressBar
+    QComboBox, QSlider, QCheckBox, QColorDialog, QMessageBox, QProgressBar,
+    QTabWidget, QFileDialog, QInputDialog
 )
 
 from rk61_hid import Rk61RgbController, RK61_KEYS, RK61_MODES
@@ -24,6 +26,23 @@ from rk61_animator import (
     compute_rk61_screen_frame,
     compute_rk61_sw_frame,
     ScreenAmbientWorker,
+)
+from rk61_presets import (
+    build_mode_export_payload,
+    compute_user_animation_frame,
+    make_animation_id,
+    parse_mode_import_payload,
+    sanitize_animation,
+    sanitize_mode_state,
+)
+from rk61_anim_editor import Rk61AnimationMaker
+from rk61_interactive import (
+    INTERACTIVE_MODES,
+    KEY_TYPE_COLORS,
+    InteractiveRgbEngine,
+    KeyEventWorker,
+    classify_key_label,
+    is_input_event_readable,
 )
 
 
@@ -240,6 +259,47 @@ class Rk61RgbPanel(QWidget):
 
     audio_requested = Signal(bool)
 
+    _BUILTIN_SW_ANIMS = [
+        ("off", "Off"),
+        ("sw_rk_rog_sleep", "ROG Sleep Double-Blink & Wave (GL553VD)"),
+        ("sw_screen_zones", "Screen Ambilight (Per-Key Mirror)"),
+        ("sw_screen_ambient", "Screen Ambient Mood (Dominant Color)"),
+        ("sw_rk_heartbeat", "Double-Thump Heartbeat Pulse"),
+        ("sw_rk_meteors", "Shooting Meteor Shower"),
+        ("sw_rk_lightning", "Thunderstorm Lightning Bolts"),
+        ("sw_rk_dna_helix", "Floating DNA Double Helix"),
+        ("sw_rk_pong", "Retro Pong Arcade Rally"),
+        ("sw_rk_snake_chase", "Serpentine Neon Snake"),
+        ("sw_rk_spiral", "Hypnotic Galaxy Spiral"),
+        ("sw_rk_fireworks", "Skyburst Fireworks Show"),
+        ("sw_rk_lava_lamp", "Molten Lava Blobs"),
+        ("sw_rk_beacon", "Dual Lighthouse Beacon"),
+        ("sw_rk_ripple_drop", "Raindrop Puddle Ripples"),
+        ("sw_rk_cyber_glitch", "Cyberpunk Scanline Glitch"),
+        ("sw_rk_checker_morph", "Breathing Diamond Checker"),
+        ("sw_rk_sunset_waves", "Ocean Sunset Horizon"),
+        ("sw_rk_outrun_drive", "Outrun Night Highway"),
+        ("sw_rk_miami_breeze", "Miami Vice Palm Breeze"),
+        ("sw_rk_vhs_tracking", "Analog VHS Tape Tracking"),
+        ("sw_rk_vapor_sun", "Retrowave Striped Sun"),
+        ("sw_rk_arcade_carpet", "90s Neon Arcade Carpet"),
+        ("sw_rk_synth_grid", "Endless Neon Wireframe Grid"),
+        ("sw_rk_flamingo_glow", "Vice Flamingo & Aqua Glow"),
+        ("sw_rk_neon_sign", "Vice Diner Neon Sign"),
+        ("sw_rk_tokyo_drift", "Midnight Vaporwave Rain"),
+        ("sw_rk_laser_prism", "80s Chroma Prism Sweep"),
+        ("sw_rk_police_sweep", "Tactical Red/Blue Sweep"),
+        ("sw_rk_starfield", "Hyperdrive Warp Starfield"),
+        ("sw_rk_aurora_curtain", "Northern Lights Curtains"),
+        ("sw_rk_orb_orbit", "Twin Binary Planet Orbit"),
+        ("sw_rk_radar", "Tactical Sonar & Target Blips"),
+        ("sw_rk_scanner", "ROG Knight Scanner"),
+        ("sw_rk_matrix", "Cyber Matrix Rain"),
+        ("sw_rk_plasma", "Pastel Aurora Drift"),
+        ("sw_rk_fire", "Campfire / ROG Ember"),
+        ("sw_rk_thermal", "Live CPU/GPU Thermal Map"),
+    ]
+
     def __init__(self, engine, controller: Optional[Rk61RgbController] = None, parent=None):
         super().__init__(parent)
         self.engine = engine
@@ -248,10 +308,23 @@ class Rk61RgbPanel(QWidget):
         self._brush_color = self._state.get("color", "#FF003C")
         self._music_mode = "off"
         self._sw_anim_mode = "off"
+        self._inter_mode = "off"
+        self._inter_engine = InteractiveRgbEngine()
+        self._latest_hybrid_music: Dict[str, str] = {}
+        self._key_worker: Optional[KeyEventWorker] = None
+        self._inter_timer = QTimer(self)
+        self._inter_timer.timeout.connect(self._on_inter_tick)
         self._music_phase = 0.0
         self._sw_phase = 0.0
+        self._user_anim_elapsed = 0.0
         self._last_usb_send = 0.0
         self._latched_beat = 0.0
+        self._latched_raw_beat = 0.0
+        self._beat_idx = 0
+        self._beat_vel = 0.0
+        self._prev_raw_beat = 0.0
+        self._prev_scaled_rms = 0.0
+        self._last_beat_jump_t = 0.0
         self._last_pulse_rgb = (0, 0, 0)
         self._smooth_keys: Dict[str, tuple[float, float, float]] = {}
         self._cpu_temp = 55
@@ -267,8 +340,23 @@ class Rk61RgbPanel(QWidget):
         self._sw_timer = QTimer(self)
         self._sw_timer.timeout.connect(self._on_sw_anim_tick)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(8)
+
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            "QTabWidget::pane { border: none; }"
+            "QTabBar::tab { background-color: #101522; color: #8f9bb8; border: 1px solid #1f273d; "
+            "border-bottom: none; border-top-left-radius: 8px; border-top-right-radius: 8px; "
+            "padding: 7px 16px; margin-right: 4px; font-weight: bold; font-size: 12px; }"
+            "QTabBar::tab:selected { background-color: #161d31; color: #ffffff; border-color: #ff003c; }"
+        )
+        outer_layout.addWidget(self.tabs)
+
+        studio_page = QWidget()
+        layout = QVBoxLayout(studio_page)
+        layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(10)
 
         # 1. Visual 61-key RK61 Preview Card
@@ -495,47 +583,7 @@ class Rk61RgbPanel(QWidget):
         sw_lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #00c3ff; letter-spacing: 0.5px;")
         self.sw_anim_combo = QComboBox()
         self.sw_anim_combo.setStyleSheet(combo_style)
-        for sid, sname in [
-            ("off", "Off"),
-            ("sw_rk_rog_sleep", "ROG Sleep Double-Blink & Wave (GL553VD)"),
-            ("sw_screen_zones", "Screen Ambilight (Per-Key Mirror)"),
-            ("sw_screen_ambient", "Screen Ambient Mood (Dominant Color)"),
-            ("sw_rk_heartbeat", "Double-Thump Heartbeat Pulse"),
-            ("sw_rk_meteors", "Shooting Meteor Shower"),
-            ("sw_rk_lightning", "Thunderstorm Lightning Bolts"),
-            ("sw_rk_dna_helix", "Floating DNA Double Helix"),
-            ("sw_rk_pong", "Retro Pong Arcade Rally"),
-            ("sw_rk_snake_chase", "Serpentine Neon Snake"),
-            ("sw_rk_spiral", "Hypnotic Galaxy Spiral"),
-            ("sw_rk_fireworks", "Skyburst Fireworks Show"),
-            ("sw_rk_lava_lamp", "Molten Lava Blobs"),
-            ("sw_rk_beacon", "Dual Lighthouse Beacon"),
-            ("sw_rk_ripple_drop", "Raindrop Puddle Ripples"),
-            ("sw_rk_cyber_glitch", "Cyberpunk Scanline Glitch"),
-            ("sw_rk_checker_morph", "Breathing Diamond Checker"),
-            ("sw_rk_sunset_waves", "Ocean Sunset Horizon"),
-            ("sw_rk_outrun_drive", "Outrun Night Highway"),
-            ("sw_rk_miami_breeze", "Miami Vice Palm Breeze"),
-            ("sw_rk_vhs_tracking", "Analog VHS Tape Tracking"),
-            ("sw_rk_vapor_sun", "Retrowave Striped Sun"),
-            ("sw_rk_arcade_carpet", "90s Neon Arcade Carpet"),
-            ("sw_rk_synth_grid", "Endless Neon Wireframe Grid"),
-            ("sw_rk_flamingo_glow", "Vice Flamingo & Aqua Glow"),
-            ("sw_rk_neon_sign", "Vice Diner Neon Sign"),
-            ("sw_rk_tokyo_drift", "Midnight Vaporwave Rain"),
-            ("sw_rk_laser_prism", "80s Chroma Prism Sweep"),
-            ("sw_rk_police_sweep", "Tactical Red/Blue Sweep"),
-            ("sw_rk_starfield", "Hyperdrive Warp Starfield"),
-            ("sw_rk_aurora_curtain", "Northern Lights Curtains"),
-            ("sw_rk_orb_orbit", "Twin Binary Planet Orbit"),
-            ("sw_rk_radar", "Tactical Sonar & Target Blips"),
-            ("sw_rk_scanner", "ROG Knight Scanner"),
-            ("sw_rk_matrix", "Cyber Matrix Rain"),
-            ("sw_rk_plasma", "Pastel Aurora Drift"),
-            ("sw_rk_fire", "Campfire / ROG Ember"),
-            ("sw_rk_thermal", "Live CPU/GPU Thermal Map"),
-        ]:
-            self.sw_anim_combo.addItem(sname, sid)
+        self._rebuild_sw_anim_combo()
         self.sw_anim_combo.currentIndexChanged.connect(self._on_sw_anim_changed)
 
         self.sw_speed_lbl = QLabel("Anim Speed: 80%")
@@ -553,23 +601,88 @@ class Rk61RgbPanel(QWidget):
         )
         self.snapshot_btn.clicked.connect(lambda: self._on_snapshot_frame(silent=False))
 
+        maker_btn = QPushButton("Animation Maker")
+        maker_btn.setToolTip("Create, edit, preview, and export custom keyframe animations")
+        maker_btn.setStyleSheet(
+            "QPushButton { background-color: #261327; color: #ff5ca8; border: 1px solid #d500f9; "
+            "border-radius: 6px; padding: 5px 10px; font-weight: bold; font-size: 11px; } "
+            "QPushButton:hover { background-color: #381a3a; }"
+        )
+        maker_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
+
         sw_l.addWidget(sw_lbl)
         sw_l.addWidget(self.sw_anim_combo, stretch=1)
         sw_l.addWidget(self.sw_speed_lbl)
         sw_l.addWidget(self.sw_speed_slider, stretch=1)
         sw_l.addWidget(self.snapshot_btn)
+        sw_l.addWidget(maker_btn)
         mv.addLayout(sw_l)
+
+        # Interactive (Key-Type & Typing Reactive) row
+        inter_l = QHBoxLayout()
+        inter_l.setSpacing(8)
+        inter_lbl = QLabel("INTERACTIVE (KEY-TYPE / TYPING):")
+        inter_lbl.setStyleSheet("font-weight: bold; font-size: 12px; color: #ff6bd6; letter-spacing: 0.5px;")
+        self.inter_combo = QComboBox()
+        self.inter_combo.setStyleSheet(combo_style)
+        for iid, iname in INTERACTIVE_MODES:
+            self.inter_combo.addItem(iname, iid)
+        self.inter_combo.currentIndexChanged.connect(self._on_inter_mode_changed)
+
+        self.inter_udev_btn = QPushButton("Enable Key Input")
+        self.inter_udev_btn.setToolTip(
+            "Install Linux udev rule 66-rk61-input.rules so global RK61 key presses trigger typing RGB without sudo"
+        )
+        self.inter_udev_btn.setStyleSheet(
+            "QPushButton { background-color: #261327; color: #ff6bd6; border: 1px solid #d500f9; "
+            "border-radius: 6px; padding: 4px 10px; font-weight: bold; font-size: 11px; } "
+            "QPushButton:hover { background-color: #381a3a; }"
+        )
+        self.inter_udev_btn.clicked.connect(self._on_install_input_udev)
+        self.inter_udev_btn.setVisible(False)
+
+        self.inter_reset_btn = QPushButton("Reset")
+        self.inter_reset_btn.setToolTip("Reset Whack-a-Key score or restart Pomodoro 25m focus timer")
+        self.inter_reset_btn.setStyleSheet("padding: 4px 10px; font-size: 11px; font-weight: bold;")
+        self.inter_reset_btn.clicked.connect(self._on_inter_reset_clicked)
+        self.inter_reset_btn.setVisible(False)
+
+        self.inter_status_lbl = QLabel("Idle")
+        self.inter_status_lbl.setStyleSheet("color: #8f9bb8; font-size: 11px;")
+
+        inter_l.addWidget(inter_lbl)
+        inter_l.addWidget(self.inter_combo, stretch=1)
+        inter_l.addWidget(self.inter_reset_btn)
+        inter_l.addWidget(self.inter_udev_btn)
+        inter_l.addWidget(self.inter_status_lbl)
+        mv.addLayout(inter_l)
         layout.addWidget(mus_card)
 
-        # 4. Quick RK61 Presets Card
+        # 4. Quick Presets, Saved Color Modes & Export/Import Card
         pre_card = QFrame()
         pre_card.setObjectName("card")
         prl = QVBoxLayout(pre_card)
         prl.setContentsMargins(16, 10, 16, 10)
         prl.setSpacing(8)
-        ph = QLabel("QUICK RK61 PRESETS")
+
+        ph_row = QHBoxLayout()
+        ph = QLabel("COLOR MODES • PRESETS & EXPORT / IMPORT")
         ph.setStyleSheet("font-weight: bold; font-size: 12px; color: #00d4ff; letter-spacing: 1px;")
-        prl.addWidget(ph)
+        save_mode_btn = QPushButton("Save Current Mode...")
+        save_mode_btn.clicked.connect(self._on_save_user_mode)
+        export_mode_btn = QPushButton("Export Mode...")
+        export_mode_btn.clicked.connect(self._on_export_mode)
+        import_mode_btn = QPushButton("Import Mode...")
+        import_mode_btn.clicked.connect(self._on_import_mode)
+        for b in (save_mode_btn, export_mode_btn, import_mode_btn):
+            b.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+
+        ph_row.addWidget(ph)
+        ph_row.addStretch()
+        ph_row.addWidget(save_mode_btn)
+        ph_row.addWidget(export_mode_btn)
+        ph_row.addWidget(import_mode_btn)
+        prl.addLayout(ph_row)
 
         pr_row = QHBoxLayout()
         presets = [
@@ -587,8 +700,41 @@ class Rk61RgbPanel(QWidget):
             pb.clicked.connect(lambda checked=False, c=pcfg: self._apply_preset(c))
             pr_row.addWidget(pb)
         prl.addLayout(pr_row)
+
+        saved_row = QHBoxLayout()
+        saved_row.setSpacing(8)
+        saved_lbl = QLabel("Saved Modes:")
+        saved_lbl.setStyleSheet("color: #8f9bb8; font-size: 11px; font-weight: bold;")
+        self.saved_modes_combo = QComboBox()
+        self.saved_modes_combo.setStyleSheet(combo_style)
+        load_saved_btn = QPushButton("Load Mode")
+        load_saved_btn.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        load_saved_btn.clicked.connect(self._on_load_user_mode)
+        del_saved_btn = QPushButton("Delete")
+        del_saved_btn.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        del_saved_btn.clicked.connect(self._on_delete_user_mode)
+        saved_row.addWidget(saved_lbl)
+        saved_row.addWidget(self.saved_modes_combo, stretch=1)
+        saved_row.addWidget(load_saved_btn)
+        saved_row.addWidget(del_saved_btn)
+        prl.addLayout(saved_row)
+
         layout.addWidget(pre_card)
         layout.addStretch()
+
+        self.anim_maker = Rk61AnimationMaker(
+            get_animations_cb=self._get_user_animations,
+            save_animations_cb=self._set_user_animations,
+        )
+        self.anim_maker.animations_changed.connect(self._on_user_animations_changed)
+        self.anim_maker.use_animation_requested.connect(self._on_use_maker_animation)
+        self.anim_maker.live_preview_frame.connect(self._on_maker_live_frame)
+
+        self.tabs.addTab(studio_page, "RGB Studio & Presets")
+        self.tabs.addTab(self.anim_maker, "Animation Maker")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        self._refresh_saved_modes_combo()
 
         self.refresh_device_status()
         init_info = self.rk.get_device_info()
@@ -609,6 +755,7 @@ class Rk61RgbPanel(QWidget):
             "per_key": dict(saved.get("per_key", {})),
             "music_mode": str(saved.get("music_mode", "off")),
             "sw_anim_mode": str(saved.get("sw_anim_mode", "off")),
+            "inter_mode": str(saved.get("inter_mode", "off")),
             "palette": str(saved.get("palette", "rog")),
             "gain": int(saved.get("gain", 10)),
             "flow": int(saved.get("flow", 6)),
@@ -621,6 +768,7 @@ class Rk61RgbPanel(QWidget):
     def _save_state(self):
         self._state["music_mode"] = self._music_mode
         self._state["sw_anim_mode"] = self._sw_anim_mode
+        self._state["inter_mode"] = self._inter_mode
         self._state["palette"] = str(self.palette_combo.currentData() or "rog")
         self._state["gain"] = self.sens_slider.value()
         self._state["flow"] = self.pace_slider.value()
@@ -650,6 +798,7 @@ class Rk61RgbPanel(QWidget):
     def _restore_saved_live_mode(self):
         saved_music = self._state.get("music_mode", "off")
         saved_sw = self._state.get("sw_anim_mode", "off")
+        saved_inter = self._state.get("inter_mode", "off")
         if saved_music != "off":
             idx = self.music_combo.findData(saved_music)
             if idx > 0:
@@ -659,6 +808,11 @@ class Rk61RgbPanel(QWidget):
             idx = self.sw_anim_combo.findData(saved_sw)
             if idx > 0:
                 self.sw_anim_combo.setCurrentIndex(idx)
+                return
+        if saved_inter != "off":
+            idx = self.inter_combo.findData(saved_inter)
+            if idx > 0:
+                self.inter_combo.setCurrentIndex(idx)
                 return
         info = self.rk.get_device_info()
         if info["available"] and info["writable"]:
@@ -679,6 +833,13 @@ class Rk61RgbPanel(QWidget):
             self._ensure_stream_worker(info["device_path_obj"])
             if self._sw_anim_mode not in ("sw_screen_zones", "sw_screen_ambient"):
                 self._on_sw_anim_tick()
+        elif self._inter_mode != "off":
+            self._ensure_stream_worker(info["device_path_obj"])
+            if self._inter_mode == "inter_music_typing_hybrid":
+                self.audio_requested.emit(True)
+            self._start_key_worker()
+            self._inter_timer.start(75)
+            self._on_inter_tick()
         else:
             self.apply_to_keyboard(silent=True)
 
@@ -747,6 +908,12 @@ class Rk61RgbPanel(QWidget):
             self._schedule_save()
 
     def _on_key_clicked(self, b_idx: int, _label: str):
+        if self._inter_mode != "off":
+            kt = classify_key_label(_label)
+            self._inter_engine.register_key_event(b_idx, _label, kt, True)
+            QTimer.singleShot(140, lambda b=b_idx, l=_label, k=kt: self._inter_engine.register_key_event(b, l, k, False))
+            self._on_inter_tick()
+            return
         self._state["mode_bit"] = 14
         key = str(b_idx)
         if self._state["per_key"].get(key) == self._brush_color:
@@ -785,12 +952,245 @@ class Rk61RgbPanel(QWidget):
             self.music_combo.setCurrentIndex(0)
         if self._sw_anim_mode != "off":
             self.sw_anim_combo.setCurrentIndex(0)
+        if self._inter_mode != "off":
+            self.inter_combo.setCurrentIndex(0)
         for k, v in preset.items():
             self._state[k] = v
         if "color" in preset:
             self._brush_color = preset["color"]
         self._sync_ui()
         self.apply_to_keyboard(silent=True)
+
+    # ── User Animations & Color Mode Export / Import ──────────────────
+    def _get_user_animations(self) -> List[Dict]:
+        raw = self.engine.config.get("rk61_user_animations", [])
+        if not isinstance(raw, list):
+            return []
+        return [sanitize_animation(a) for a in raw if isinstance(a, dict)]
+
+    def _set_user_animations(self, anims: List[Dict]):
+        self.engine.config["rk61_user_animations"] = [sanitize_animation(a) for a in anims]
+        self.engine.save_config()
+
+    def _find_user_animation(self, anim_id: str) -> Optional[Dict]:
+        for anim in self._get_user_animations():
+            if anim["id"] == anim_id:
+                return anim
+        return None
+
+    def _rebuild_sw_anim_combo(self):
+        cur = self.sw_anim_combo.currentData() if self.sw_anim_combo.count() else "off"
+        self.sw_anim_combo.blockSignals(True)
+        self.sw_anim_combo.clear()
+        for sid, sname in self._BUILTIN_SW_ANIMS:
+            self.sw_anim_combo.addItem(sname, sid)
+        for anim in self._get_user_animations():
+            self.sw_anim_combo.addItem(f"★ {anim['name']} (Maker)", f"user:{anim['id']}")
+        idx = self.sw_anim_combo.findData(cur)
+        self.sw_anim_combo.setCurrentIndex(max(0, idx))
+        self.sw_anim_combo.blockSignals(False)
+
+    def _on_user_animations_changed(self):
+        prev_mode = self._sw_anim_mode
+        self._rebuild_sw_anim_combo()
+        if prev_mode.startswith("user:") and self.sw_anim_combo.findData(prev_mode) < 0:
+            self.sw_anim_combo.setCurrentIndex(0)
+
+    def _on_use_maker_animation(self, sw_id: str):
+        self._rebuild_sw_anim_combo()
+        idx = self.sw_anim_combo.findData(sw_id)
+        if idx >= 0:
+            self.tabs.setCurrentIndex(0)
+            self.sw_anim_combo.setCurrentIndex(idx)
+
+    def _on_tab_changed(self, idx: int):
+        if idx == 0 and hasattr(self, "anim_maker"):
+            self.anim_maker.stop_preview()
+
+    def _on_maker_live_frame(self, per_key: Dict[str, str]):
+        if self._music_mode != "off":
+            self.music_combo.setCurrentIndex(0)
+        if self._sw_anim_mode != "off":
+            self.sw_anim_combo.setCurrentIndex(0)
+        info = self.rk.get_device_info()
+        if info["available"] and info["writable"]:
+            self._ensure_stream_worker(info["device_path_obj"])
+            bright = max(1, self._state.get("brightness", 5))
+            bufs = self.rk.build_live_frame_buffers(per_key, brightness=bright)
+            self._stream_worker.submit_packets(bufs)
+
+    def _get_saved_modes(self) -> List[Dict]:
+        raw = self.engine.config.get("rk61_saved_modes", [])
+        return [m for m in raw if isinstance(m, dict) and isinstance(m.get("mode"), dict)] if isinstance(raw, list) else []
+
+    def _refresh_saved_modes_combo(self):
+        self.saved_modes_combo.clear()
+        modes = self._get_saved_modes()
+        if not modes:
+            self.saved_modes_combo.addItem("(No saved custom modes yet)", None)
+            return
+        for i, entry in enumerate(modes):
+            self.saved_modes_combo.addItem(str(entry.get("name") or f"Mode {i + 1}"), i)
+
+    def _capture_full_mode_state(self) -> Dict:
+        self._state["music_mode"] = self._music_mode
+        self._state["sw_anim_mode"] = self._sw_anim_mode
+        self._state["inter_mode"] = self._inter_mode
+        self._state["palette"] = str(self.palette_combo.currentData() or "rog")
+        self._state["gain"] = self.sens_slider.value()
+        self._state["flow"] = self.pace_slider.value()
+        self._state["sw_speed"] = self.sw_speed_slider.value()
+        return sanitize_mode_state(self._state)
+
+    def _apply_full_mode_state(self, mode_cfg: Dict):
+        clean = sanitize_mode_state(mode_cfg)
+        self.stop_stream()
+        if self._music_mode != "off":
+            self.audio_requested.emit(False)
+            self.audio_meter.set_percent(0, auto_warn=False)
+            self.music_status_lbl.setText("Idle")
+            self.music_status_lbl.setStyleSheet("color: #8f9bb8; font-size: 11px;")
+
+        for w in (self.music_combo, self.sw_anim_combo):
+            w.blockSignals(True)
+        self.music_combo.setCurrentIndex(0)
+        self.sw_anim_combo.setCurrentIndex(0)
+        for w in (self.music_combo, self.sw_anim_combo):
+            w.blockSignals(False)
+        self._music_mode = "off"
+        self._sw_anim_mode = "off"
+
+        self._state = dict(clean)
+        self._brush_color = clean["color"]
+        self._sync_ui()
+        self._restore_live_ui_controls()
+        self._save_state()
+
+        if clean["music_mode"] != "off":
+            idx = self.music_combo.findData(clean["music_mode"])
+            if idx > 0:
+                self.music_combo.setCurrentIndex(idx)
+                return
+        if clean["sw_anim_mode"] != "off":
+            idx = self.sw_anim_combo.findData(clean["sw_anim_mode"])
+            if idx > 0:
+                self.sw_anim_combo.setCurrentIndex(idx)
+                return
+        self.apply_to_keyboard(silent=True)
+
+    def _on_save_user_mode(self):
+        name, ok = QInputDialog.getText(self, "Save Color Mode", "Preset name:")
+        if not ok or not name.strip():
+            return
+        mode_name = name.strip()[:60]
+        saved = self._get_saved_modes()
+        entry = {"name": mode_name, "mode": self._capture_full_mode_state()}
+        existing_idx = next((i for i, m in enumerate(saved) if m.get("name") == mode_name), None)
+        if existing_idx is not None:
+            saved[existing_idx] = entry
+        else:
+            saved.append(entry)
+        self.engine.config["rk61_saved_modes"] = saved
+        self.engine.save_config()
+        self._refresh_saved_modes_combo()
+        idx = self.saved_modes_combo.findText(mode_name)
+        if idx >= 0:
+            self.saved_modes_combo.setCurrentIndex(idx)
+
+    def _on_load_user_mode(self):
+        idx = self.saved_modes_combo.currentData()
+        if idx is None:
+            return
+        saved = self._get_saved_modes()
+        if 0 <= int(idx) < len(saved):
+            self._apply_full_mode_state(saved[int(idx)]["mode"])
+
+    def _on_delete_user_mode(self):
+        idx = self.saved_modes_combo.currentData()
+        if idx is None:
+            return
+        saved = self._get_saved_modes()
+        if 0 <= int(idx) < len(saved):
+            saved.pop(int(idx))
+            self.engine.config["rk61_saved_modes"] = saved
+            self.engine.save_config()
+            self._refresh_saved_modes_combo()
+
+    def _on_export_mode(self):
+        mode_state = self._capture_full_mode_state()
+        custom_anim = None
+        if mode_state["sw_anim_mode"].startswith("user:"):
+            custom_anim = self._find_user_animation(mode_state["sw_anim_mode"].split(":", 1)[1])
+
+        default_name = (
+            custom_anim["name"] if custom_anim
+            else (self.saved_modes_combo.currentText() if self.saved_modes_combo.currentData() is not None else "rk61_color_mode")
+        )
+        slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in default_name).strip("_") or "rk61_color_mode"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export RK61 Color Mode",
+            f"{slug}.rk61mode.json",
+            "RK61 Color Mode (*.rk61mode.json *.json)",
+        )
+        if not path:
+            return
+        try:
+            payload = build_mode_export_payload(default_name, mode_state, custom_animation=custom_anim)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            QMessageBox.information(self, "Mode Exported", f"Exported color mode to:\n{path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Export Failed", str(e))
+
+    def _on_import_mode(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import RK61 Color Mode",
+            "",
+            "RK61 Color Mode (*.rk61mode.json *.json)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            name, mode_state, bundled_anim = parse_mode_import_payload(data)
+
+            if bundled_anim is not None:
+                anims = self._get_user_animations()
+                existing = next((a for a in anims if a["id"] == bundled_anim["id"]), None)
+                if existing is None:
+                    anims.append(bundled_anim)
+                elif existing["name"] != bundled_anim["name"]:
+                    bundled_anim["id"] = make_animation_id()
+                    anims.append(bundled_anim)
+                else:
+                    anims = [bundled_anim if a["id"] == bundled_anim["id"] else a for a in anims]
+                self._set_user_animations(anims)
+                mode_state["sw_anim_mode"] = f"user:{bundled_anim['id']}"
+                self._rebuild_sw_anim_combo()
+                self.anim_maker.reload_from_store()
+
+            # Save into Saved Modes list as well so it stays one click away
+            saved = self._get_saved_modes()
+            entry = {"name": name, "mode": mode_state}
+            existing_idx = next((i for i, m in enumerate(saved) if m.get("name") == name), None)
+            if existing_idx is not None:
+                saved[existing_idx] = entry
+            else:
+                saved.append(entry)
+            self.engine.config["rk61_saved_modes"] = saved
+            self.engine.save_config()
+            self._refresh_saved_modes_combo()
+            idx = self.saved_modes_combo.findText(name)
+            if idx >= 0:
+                self.saved_modes_combo.setCurrentIndex(idx)
+
+            self._apply_full_mode_state(mode_state)
+            QMessageBox.information(self, "Mode Imported", f"Imported and applied '{name}'.")
+        except Exception as e:
+            QMessageBox.warning(self, "Import Failed", str(e))
 
     def _on_install_udev(self):
         ok, msg = self.rk.install_udev_rule()
@@ -802,12 +1202,178 @@ class Rk61RgbPanel(QWidget):
 
     def stop_stream(self):
         self._sw_timer.stop()
+        self._inter_timer.stop()
+        self._stop_key_worker()
+        if hasattr(self, "anim_maker"):
+            self.anim_maker.stop_preview()
         if self._screen_worker is not None:
             self._screen_worker.stop()
             self._screen_worker = None
         if self._stream_worker is not None:
             self._stream_worker.stop()
             self._stream_worker = None
+
+    def _stop_key_worker(self):
+        if self._key_worker is not None:
+            self._key_worker.stop()
+            self._key_worker = None
+
+    def _reset_inter_mode_silent(self):
+        was_hybrid = self._inter_mode == "inter_music_typing_hybrid"
+        self._inter_mode = "off"
+        self._inter_timer.stop()
+        self._stop_key_worker()
+        if was_hybrid and self._music_mode == "off":
+            self.audio_requested.emit(False)
+            self.audio_meter.set_percent(0, auto_warn=False)
+        self._latest_hybrid_music = {}
+        if hasattr(self, "inter_combo"):
+            self.inter_combo.blockSignals(True)
+            self.inter_combo.setCurrentIndex(0)
+            self.inter_combo.blockSignals(False)
+        if hasattr(self, "inter_reset_btn"):
+            self.inter_reset_btn.setVisible(False)
+        if hasattr(self, "inter_udev_btn"):
+            self.inter_udev_btn.setVisible(False)
+        if hasattr(self, "inter_status_lbl"):
+            self.inter_status_lbl.setText("Idle")
+            self.inter_status_lbl.setStyleSheet("color: #8f9bb8; font-size: 11px;")
+
+    def _on_inter_reset_clicked(self):
+        if self._inter_mode == "inter_whack_a_key":
+            self._inter_engine.reset_game()
+        elif self._inter_mode == "inter_pomodoro_timer":
+            self._inter_engine.reset_pomodoro()
+        elif self._inter_mode == "inter_combo_meter":
+            self._inter_engine.combo_count = 0
+        self._on_inter_tick()
+
+    def _on_install_input_udev(self):
+        ok, msg = self.rk.install_input_udev_rule()
+        if ok:
+            QMessageBox.information(self, "Interactive Key Input Enabled", msg)
+            if self._inter_mode != "off":
+                self._start_key_worker()
+        else:
+            QMessageBox.warning(self, "Input udev Setup Failed", msg)
+
+    def _start_key_worker(self):
+        self._stop_key_worker()
+        info = self.rk.get_device_info()
+        vid = info.get("vid", "258a")
+        pid = info.get("pid", "00e1")
+        readable, detail = is_input_event_readable(vid, pid)
+        if not readable:
+            self.inter_udev_btn.setVisible(True)
+            self.inter_status_lbl.setText("Click keys on preview (Enable Key Input for global)")
+            self.inter_status_lbl.setStyleSheet("color: #ffaa00; font-size: 11px; font-weight: bold;")
+            return
+        self.inter_udev_btn.setVisible(False)
+        self._key_worker = KeyEventWorker(vid=vid, pid=pid, parent=self)
+        self._key_worker.key_event.connect(self._on_global_key_event)
+        self._key_worker.status_ready.connect(
+            lambda _s: (
+                self.inter_status_lbl.setText("● Live Keys Active"),
+                self.inter_status_lbl.setStyleSheet("color: #00d26a; font-size: 11px; font-weight: bold;"),
+            )
+        )
+        self._key_worker.error_signal.connect(self._on_key_worker_error)
+        self._key_worker.start()
+
+    def _on_key_worker_error(self, msg: str):
+        self.inter_udev_btn.setVisible(True)
+        self.inter_status_lbl.setText(f"Input: {msg[:34]}")
+        self.inter_status_lbl.setStyleSheet("color: #ffaa00; font-size: 11px; font-weight: bold;")
+
+    def _on_global_key_event(self, b_idx: int, label: str, key_type: str, is_press: bool):
+        self._inter_engine.register_key_event(b_idx, label, key_type, is_press)
+
+    def _on_inter_mode_changed(self):
+        prev_mode = self._inter_mode
+        mode = str(self.inter_combo.currentData() or "off")
+        self._inter_mode = mode
+        if mode == "off":
+            self._inter_timer.stop()
+            self._stop_key_worker()
+            self._inter_engine.reset()
+            self._latest_hybrid_music = {}
+            self.inter_reset_btn.setVisible(False)
+            self.inter_udev_btn.setVisible(False)
+            self.inter_status_lbl.setText("Idle")
+            self.inter_status_lbl.setStyleSheet("color: #8f9bb8; font-size: 11px;")
+            if prev_mode == "inter_music_typing_hybrid" and self._music_mode == "off":
+                self.audio_requested.emit(False)
+                self.audio_meter.set_percent(0, auto_warn=False)
+            self._save_state()
+            if self._music_mode == "off" and self._sw_anim_mode == "off":
+                self.stop_stream()
+                self.apply_to_keyboard(silent=True)
+            return
+
+        if self._music_mode != "off":
+            self.music_combo.blockSignals(True)
+            self.music_combo.setCurrentIndex(0)
+            self.music_combo.blockSignals(False)
+            self._music_mode = "off"
+            if mode != "inter_music_typing_hybrid":
+                self.audio_requested.emit(False)
+                self.audio_meter.set_percent(0, auto_warn=False)
+            self.music_status_lbl.setText("Interactive Active")
+        if self._sw_anim_mode != "off":
+            self.sw_anim_combo.blockSignals(True)
+            self.sw_anim_combo.setCurrentIndex(0)
+            self.sw_anim_combo.blockSignals(False)
+            self._sw_anim_mode = "off"
+            self._sw_timer.stop()
+            self._stop_screen_worker()
+
+        self._inter_engine.reset()
+        if mode == "inter_whack_a_key":
+            self._inter_engine.reset_game()
+        elif mode == "inter_pomodoro_timer":
+            self._inter_engine.reset_pomodoro()
+        self.inter_reset_btn.setVisible(mode in ("inter_whack_a_key", "inter_pomodoro_timer", "inter_combo_meter"))
+
+        if mode == "inter_music_typing_hybrid":
+            self._latest_hybrid_music = {}
+            self.audio_requested.emit(True)
+        elif prev_mode == "inter_music_typing_hybrid":
+            self._latest_hybrid_music = {}
+            self.audio_requested.emit(False)
+            self.audio_meter.set_percent(0, auto_warn=False)
+
+        self._save_state()
+        info = self.rk.get_device_info()
+        if info["available"] and info["writable"]:
+            self._ensure_stream_worker(info["device_path_obj"])
+        self._start_key_worker()
+        self._inter_timer.start(75)
+        self._on_inter_tick()
+
+    def _on_inter_tick(self):
+        if self._inter_mode == "off":
+            self._inter_timer.stop()
+            return
+        raw_per_key = self._inter_engine.compute_frame(
+            self._inter_mode,
+            music_frame=self._latest_hybrid_music if self._inter_mode == "inter_music_typing_hybrid" else None,
+            cpu_temp=self._cpu_temp,
+            gpu_temp=self._gpu_temp,
+        )
+        alpha = 0.65 if self._inter_mode in ("inter_crosshair_laser", "inter_key_type_ripple", "inter_whack_a_key") else 0.48
+        per_key = self._smooth_per_key_map(raw_per_key, alpha=alpha)
+        bright = max(1, self._state.get("brightness", 5))
+        self.preview.set_state({**self._state, "mode_bit": 14, "brightness": bright, "per_key": per_key})
+        info = self.rk.get_device_info()
+        if info["available"] and info["writable"]:
+            self._ensure_stream_worker(info["device_path_obj"])
+            bufs = self.rk.build_live_frame_buffers(per_key, brightness=bright)
+            self._stream_worker.submit_packets(bufs)
+        summary = self._inter_engine.get_status_summary(self._inter_mode)
+        if self._key_worker is not None:
+            self.inter_status_lbl.setText(f"● {summary}")
+        elif self._inter_mode in ("inter_whack_a_key", "inter_pomodoro_timer", "inter_telemetry_edge"):
+            self.inter_status_lbl.setText(f"{summary} (Preview/Click)")
 
     def _stop_screen_worker(self):
         if self._screen_worker is not None:
@@ -833,10 +1399,13 @@ class Rk61RgbPanel(QWidget):
             self._sw_timer.stop()
             self._stop_screen_worker()
             self._save_state()
-            if self._music_mode == "off":
+            if self._music_mode == "off" and self._inter_mode == "off":
                 self.stop_stream()
                 self.apply_to_keyboard(silent=True)
             return
+
+        if self._inter_mode != "off":
+            self._reset_inter_mode_silent()
 
         if self._music_mode != "off":
             self.music_combo.blockSignals(True)
@@ -847,6 +1416,11 @@ class Rk61RgbPanel(QWidget):
             self.audio_meter.set_percent(0, auto_warn=False)
             self.music_status_lbl.setText("Software Anim Active")
         self._save_state()
+        self._beat_vel = 0.0
+        self._latched_beat = 0.0
+        self._latched_raw_beat = 0.0
+        self._prev_raw_beat = 0.0
+        self._prev_scaled_rms = 0.0
 
         info = self.rk.get_device_info()
         if info["available"] and not info["writable"]:
@@ -884,6 +1458,7 @@ class Rk61RgbPanel(QWidget):
             return
 
         self._stop_screen_worker()
+        self._user_anim_elapsed = 0.0
         self._sw_timer.start(85)
         self._on_sw_anim_tick()
 
@@ -951,18 +1526,28 @@ class Rk61RgbPanel(QWidget):
             self._sw_timer.stop()
             return
         pct = self.sw_speed_slider.value()  # 0..200% (100% = previous max 10/10 = 0.25 phase step; 200% = 2x overdrive)
-        self._sw_phase = (self._sw_phase + 0.0025 * pct) % (2.0 * math.pi * 100.0)
-        pal = self.palette_combo.currentData()
-        raw_per_key = compute_rk61_sw_frame(
-            self._sw_anim_mode,
-            self._sw_phase,
-            self._brush_color,
-            palette=pal,
-            cpu_temp=self._cpu_temp,
-            gpu_temp=self._gpu_temp,
-        )
-        base_alpha = 0.50 if self._sw_anim_mode in ("sw_rk_rog_sleep", "sw_rk_heartbeat", "sw_rk_lightning", "sw_rk_cyber_glitch") else 0.38
-        alpha_sw = min(0.88, base_alpha + max(0.0, (pct - 100) / 100.0) * 0.30)
+        if self._sw_anim_mode.startswith("user:"):
+            anim_id = self._sw_anim_mode.split(":", 1)[1]
+            user_anim = self._find_user_animation(anim_id)
+            if user_anim is None:
+                self.sw_anim_combo.setCurrentIndex(0)
+                return
+            self._user_anim_elapsed += 0.085 * (pct / 100.0)
+            raw_per_key = compute_user_animation_frame(user_anim, self._user_anim_elapsed)
+            alpha_sw = 0.88 if user_anim.get("transition") == "step" else 0.55
+        else:
+            self._sw_phase = (self._sw_phase + 0.0025 * pct) % (2.0 * math.pi * 100.0)
+            pal = self.palette_combo.currentData()
+            raw_per_key = compute_rk61_sw_frame(
+                self._sw_anim_mode,
+                self._sw_phase,
+                self._brush_color,
+                palette=pal,
+                cpu_temp=self._cpu_temp,
+                gpu_temp=self._gpu_temp,
+            )
+            base_alpha = 0.50 if self._sw_anim_mode in ("sw_rk_rog_sleep", "sw_rk_heartbeat", "sw_rk_lightning", "sw_rk_cyber_glitch") else 0.38
+            alpha_sw = min(0.88, base_alpha + max(0.0, (pct - 100) / 100.0) * 0.30)
         per_key = self._smooth_per_key_map(raw_per_key, alpha=alpha_sw)
         preview_cfg = {
             **self._state,
@@ -998,6 +1583,9 @@ class Rk61RgbPanel(QWidget):
             self.apply_to_keyboard(silent=True)
             return
 
+        if self._inter_mode != "off":
+            self._reset_inter_mode_silent()
+
         if self._sw_anim_mode != "off":
             self.sw_anim_combo.blockSignals(True)
             self.sw_anim_combo.setCurrentIndex(0)
@@ -1006,6 +1594,11 @@ class Rk61RgbPanel(QWidget):
             self._sw_timer.stop()
             self._stop_screen_worker()
         self._save_state()
+        self._beat_vel = 0.0
+        self._latched_beat = 0.0
+        self._latched_raw_beat = 0.0
+        self._prev_raw_beat = 0.0
+        self._prev_scaled_rms = 0.0
 
         info = self.rk.get_device_info()
         if info["available"] and not info["writable"]:
@@ -1032,14 +1625,38 @@ class Rk61RgbPanel(QWidget):
         self.audio_requested.emit(True)
 
     def on_audio_spectrum(self, bands: List[float], rms: float, beat: float):
-        if self._music_mode == "off":
+        is_hybrid = self._inter_mode == "inter_music_typing_hybrid"
+        if self._music_mode == "off" and not is_hybrid:
             return
         gain = (self.sens_slider.value() / 10.0) ** 1.15
         scaled_bands = [min(1.0, b * gain) for b in bands]
         scaled_rms = min(1.0, rms * gain)
         scaled_beat = min(1.0, beat * gain)
         self._latched_beat = max(self._latched_beat, scaled_beat)
+        self._latched_raw_beat = max(self._latched_raw_beat, beat)
         self.audio_meter.set_percent(max(scaled_rms, max(scaled_bands) * 0.85, scaled_beat) * 100.0, auto_warn=False)
+
+        if is_hybrid:
+            now_h = time.monotonic()
+            if beat >= 0.54 and (now_h - self._last_beat_jump_t) >= 0.14:
+                self._beat_idx = (self._beat_idx + 1) % 1000000
+                self._last_beat_jump_t = now_h
+                self._beat_vel = max(self._beat_vel, min(1.4, 0.72 + beat * 0.65))
+            self._beat_vel = min(1.4, self._beat_vel * 0.65)
+            self._music_phase = (self._music_phase + self._beat_vel * 0.38) % (2.0 * math.pi * 100.0)
+            self._latest_hybrid_music = compute_rk61_music_frame(
+                "music_eq_mirror",
+                scaled_bands,
+                scaled_rms,
+                self._latched_beat,
+                self._music_phase,
+                self._brush_color,
+                palette=self.palette_combo.currentData(),
+                beat_idx=self._beat_idx,
+            )
+            self._latched_beat *= 0.85
+            self._latched_raw_beat = 0.0
+            return
 
         pace_val = self.pace_slider.value()  # 1..10
         # Unified volatile 0x06 0x00 RAM stream (~62ms burst w/ 1.5ms gaps -> ~28% bus headroom at Snappy 10):
@@ -1051,9 +1668,28 @@ class Rk61RgbPanel(QWidget):
         self._last_usb_send = now
 
         frame_beat = self._latched_beat
+        raw_beat = self._latched_raw_beat
         self._latched_beat = 0.0
-        beat_step = 0.22 if frame_beat >= 0.55 else 0.0
-        self._music_phase = (self._music_phase + 0.07 + 0.13 * scaled_rms + beat_step) % (2.0 * math.pi * 100.0)
+        self._latched_raw_beat = 0.0
+
+        # Beat-driven kinetic phase: steps/lunges ONLY on real beats or volume transients (zero constant timer drift)
+        beat_fired = raw_beat >= 0.54 and (
+            raw_beat > self._prev_raw_beat + 0.05 or (now - self._last_beat_jump_t) >= 0.24
+        )
+        if beat_fired and (now - self._last_beat_jump_t) >= 0.14:
+            self._beat_idx = (self._beat_idx + 1) % 1000000
+            self._last_beat_jump_t = now
+            self._beat_vel = max(self._beat_vel, min(1.4, 0.72 + raw_beat * 0.65))
+        self._prev_raw_beat = raw_beat
+
+        d_rms = max(0.0, scaled_rms - self._prev_scaled_rms)
+        self._prev_scaled_rms = scaled_rms
+        self._beat_vel = min(1.4, self._beat_vel * 0.60 + d_rms * 1.15)
+        if scaled_rms < 0.02 and max(scaled_bands) < 0.03:
+            self._beat_vel = 0.0
+        else:
+            self._music_phase = (self._music_phase + self._beat_vel * 0.52) % (2.0 * math.pi * 100.0)
+
         raw_per_key = compute_rk61_music_frame(
             self._music_mode,
             scaled_bands,
@@ -1062,9 +1698,10 @@ class Rk61RgbPanel(QWidget):
             self._music_phase,
             self._brush_color,
             palette=self.palette_combo.currentData(),
+            beat_idx=self._beat_idx,
         )
 
-        ema_alpha = 0.18 + (pace_val - 1) * (0.28 / 9.0)
+        ema_alpha = 0.24 + (pace_val - 1) * (0.36 / 9.0)
         per_key = self._smooth_per_key_map(raw_per_key, alpha=ema_alpha)
 
         is_silent = max(scaled_bands) < 0.03 and scaled_rms < 0.025 and all(v == "#000000" for v in per_key.values())
@@ -1110,6 +1747,8 @@ class Rk61RgbPanel(QWidget):
             self.sw_anim_combo.blockSignals(True)
             self.sw_anim_combo.setCurrentIndex(0)
             self.sw_anim_combo.blockSignals(False)
+        if self._inter_mode != "off":
+            self._reset_inter_mode_silent()
 
         self._state["mode_bit"] = 14
         self._state["per_key"] = snap

@@ -703,6 +703,48 @@ class Rk61RgbController:
         except Exception as e:
             return False, str(e)
 
+    def install_input_udev_rule(self) -> Tuple[bool, str]:
+        """Installs Linux uaccess udev rule for RK61 keyboard event* reading (typing-reactive RGB)."""
+        if not IS_LINUX:
+            return True, "Windows supports global key polling natively (no udev rule required)."
+        info = self.get_device_info()
+        vid = info.get("vid", "258a")
+        pid = info.get("pid", "00e1")
+        try:
+            res = subprocess.run(
+                ["pkexec", "/usr/bin/python3", self._script_path(), "--install-input-udev", vid, pid],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if res.returncode == 0:
+                return True, res.stdout.strip() or f"Installed input udev rule for {vid}:{pid}!"
+            if res.returncode in (126, 127):
+                return False, "Authorization canceled."
+            return False, (res.stderr or res.stdout or "Failed installing input udev rule.").strip()
+        except Exception as e:
+            return False, str(e)
+
+
+def _install_input_udev_root(vid: str, pid: str) -> int:
+    if not (len(vid) == 4 and len(pid) == 4 and all(c in "0123456789abcdefABCDEF" for c in vid + pid)):
+        print("Invalid VID/PID", file=sys.stderr)
+        return 1
+    vid = vid.lower()
+    pid = pid.lower()
+    rule = (
+        f'# Allow active local user session & wheel group to read RK61 key events for interactive RGB ({vid}:{pid})\n'
+        f'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{{idVendor}}=="{vid}", ATTRS{{idProduct}}=="{pid}", MODE="0660", GROUP="wheel", TAG+="uaccess"\n'
+    )
+    rule_path = "/etc/udev/rules.d/66-rk61-input.rules"
+    with open(rule_path, "w", encoding="utf-8") as f:
+        f.write(rule)
+    os.chmod(rule_path, 0o644)
+    subprocess.run(["udevadm", "control", "--reload-rules"], check=False)
+    subprocess.run(["udevadm", "trigger", "--subsystem-match=input", "--action=change"], check=False)
+    print(f"Installed {rule_path} for {vid}:{pid}. Typing-reactive key events enabled!")
+    return 0
+
 
 def _install_udev_root(vid: str, pid: str) -> int:
     if not (len(vid) == 4 and len(pid) == 4 and all(c in "0123456789abcdefABCDEF" for c in vid + pid)):
@@ -736,10 +778,13 @@ def main() -> int:
     parser.add_argument("--info", action="store_true", help="Print detected RK61 device info")
     parser.add_argument("--apply-stdin", action="store_true", help="Read JSON config from stdin and write HID")
     parser.add_argument("--install-udev", nargs=2, metavar=("VID", "PID"), help="Install Linux udev uaccess rule")
+    parser.add_argument("--install-input-udev", nargs=2, metavar=("VID", "PID"), help="Install Linux input event udev rule")
     args = parser.parse_args()
 
     if args.install_udev:
         return _install_udev_root(args.install_udev[0], args.install_udev[1])
+    if args.install_input_udev:
+        return _install_input_udev_root(args.install_input_udev[0], args.install_input_udev[1])
 
     ctrl = Rk61RgbController()
     if args.apply_stdin:
