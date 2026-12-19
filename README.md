@@ -1,8 +1,18 @@
 # RK61 RGB Studio
 
-An open-source, cross-platform RGB controller, live audio visualizer, and screen ambilight studio for the **Royal Kludge RK61** (`SinoWealth 258A:00E1`, 61-key ANSI USB HID).
+[![GitHub Release](https://img.shields.io/github/v/release/Deestudio8/RK61-RGB-Custom-RGB-Controller?color=ff003c&label=Release)](https://github.com/Deestudio8/RK61-RGB-Custom-RGB-Controller/releases)
+[![License: MIT](https://img.shields.io/github/license/Deestudio8/RK61-RGB-Custom-RGB-Controller?color=00d4ff)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-00e676)](#download)
+[![Python](https://img.shields.io/badge/Python-3.10%2B%20%7C%20PySide6-3776AB)](#architecture)
+[![GitHub Stars](https://img.shields.io/github/stars/Deestudio8/RK61-RGB-Custom-RGB-Controller?style=flat&color=ffb300)](https://github.com/Deestudio8/RK61-RGB-Custom-RGB-Controller/stargazers)
 
-Built with **PySide6**, it unlocks smooth, non-blinking **volatile RAM streaming (`0x06 0x00`)** over USB HID Feature Reports (`0x0A`) — eliminating onboard flash wear and global strobe flickering during live music and custom software animations.
+## About
+
+An open-source, cross-platform RGB controller, live audio visualizer, typing-reactive studio, and screen ambilight suite for the **Royal Kludge RK61** (`SinoWealth 258A:00E1`, 61-key ANSI USB HID).
+
+Built with **PySide6**, it unlocks smooth, non-blinking **volatile RAM streaming (`0x06 0x00`)** over USB HID Feature Reports (`0x0A`) — eliminating onboard flash wear and global strobe flickering during live music, typing-reactive effects, and custom software animations.
+
+> **Companion Project:** Originally built alongside [ASUS ROG Control Center for Bazzite Linux](https://github.com/Deestudio8/Asus-GL553VD-ROG-Control-Center) and split into a standalone Linux + Windows studio.
 
 > **Disclaimer (Vibecoded / Made with AI):** This project was vibecoded with AI assistance. It works on my setup, may have rough edges, and is provided as-is — use at your own discretion.
 
